@@ -56,6 +56,13 @@ abbreviation `Intl` reports for that zone (`AEDT`, `GMT+11`, …), never a fixed
 | `minimax` | `api.minimax.io/v1/api/openplatform/coding_plan/remains` |
 | `deepseek` | `api.deepseek.com/user/balance` |
 | `claude-subscription-directsdk-experimental` | provider plugin's `/usage` hook (Claude Code `get_usage`: session, weekly, per-model) |
+| `vibe-cli` | `api.mistral.ai/v1/billing/budget` → `vibe_budget` + `/billing/subscription` (monthly Vibe Code allowance) |
+| `mistral` | `api.mistral.ai/v1/billing/budget` → `api_budget` + `/billing/subscription` (monthly API budget) |
+
+Mistral is **two separate subscriptions** on the same organization, so it gets two cards and
+they are never summed: `vibe-cli` reads the `vibe_budget` row (the Vibe Code allowance, key from
+`MISTRAL_VIBE_API_KEY`), `mistral` reads the `api_budget` row (the plain API allowance, key from the
+`mistral` credential pool). The same `/billing/budget` payload carries both.
 
 Providers with no quota API are listed with an explicit reason instead of a fabricated
 bar. Absence-path providers (Grok/SuperGrok, Gemini Code Assist OAuth, Cursor, Kiro) need

@@ -61,13 +61,15 @@ _FALLBACK_LABELS = {
     "lmstudio": "LM Studio",
     "custom": "Custom endpoint",
     "claude-subscription-directsdk-experimental": "Claude Code (subscription)",
+    "vibe-cli": "Mistral Vibe (CLI)",
+    "mistral": "Mistral API",
 }
 
 # Providers whose subscription quota can be read live.
 _QUOTA_CAPABLE = frozenset({
     "anthropic", "openai-codex", "openrouter", "nous", "copilot",
     "opencode-go", "opencode-zen", "zai", "kimi-coding", "minimax", "deepseek",
-    "claude-subscription-directsdk-experimental",
+    "claude-subscription-directsdk-experimental", "vibe-cli", "mistral",
 })
 
 _ENV_HINTS = {
@@ -88,6 +90,8 @@ _ENV_HINTS = {
     "alibaba": "DASHSCOPE_API_KEY",
     "xiaomi": "XIAOMI_API_KEY",
     "nous": "NOUS_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "vibe-cli": "MISTRAL_VIBE_API_KEY",
 }
 
 
@@ -639,6 +643,129 @@ def _probe_deepseek() -> dict[str, Any]:
             "fetched_at": datetime.now(timezone.utc).isoformat()}
 
 
+_MISTRAL_BILLING_BASE = "https://api.mistral.ai/v1"
+# Vibe's own usage gauge reads the same two endpoints (vibe/app_server/_billing.py).
+_MISTRAL_PLAN_TITLES = {"FREE": "Free", "INDIVIDUAL": "Pro", "EDU": "Student", "TEAM": "Team"}
+# budget_key -> (window label, provider title)
+_MISTRAL_BUDGETS = {
+    "vibe-cli": ("vibe_budget", "Vibe Code (monthly)"),
+    "mistral": ("api_budget", "API budget (monthly)"),
+}
+
+
+def _secret_key(env_name: str) -> Optional[str]:
+    """A profile-scoped secret by name (never serialized, never logged)."""
+    try:
+        from agent.secret_scope import get_secret
+
+        value = get_secret(env_name)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+    except Exception:  # noqa: BLE001 - unscoped/unavailable means no key
+        log.debug("secret lookup failed for %s", env_name, exc_info=True)
+        return None
+
+
+def _mistral_key(provider: str) -> Optional[str]:
+    """The provider's key: runtime resolution first, then the plugin's own env var.
+
+    ``vibe-cli`` is served by the vibe-cli model-provider plugin and keeps its key in
+    ``MISTRAL_VIBE_API_KEY``; the plain ``mistral`` API profile resolves from its
+    credential pool. Both belong to the same Mistral organization, but they are two
+    separate subscriptions, so each gets its own card.
+    """
+    # The plugin's own env var is authoritative for ``vibe-cli``: its runtime profile
+    # hands back a placeholder ("vibe-cli"), not the billing key, and a wrong key is a
+    # 401 on a card that should have worked. The plain ``mistral`` profile resolves from
+    # its credential pool, then falls back to the env var.
+    if provider == "vibe-cli":
+        return _secret_key("MISTRAL_VIBE_API_KEY") or _runtime_key(provider)
+    key = _runtime_key(provider)
+    return key or _secret_key("MISTRAL_API_KEY")
+
+
+def _probe_mistral_billing(provider: str) -> dict[str, Any]:
+    """Mistral plan usage: one monthly budget window per provider.
+
+    ``GET /billing/budget`` carries both budgets (``vibe_budget`` and ``api_budget``);
+    ``GET /billing/subscription`` only names the plan. The two are separate allowances
+    billed to the same organization — never summed, each one its own card.
+    """
+    budget_key, window_label = _MISTRAL_BUDGETS[provider]
+    source = f"mistral_billing_{budget_key}"
+    key = _mistral_key(provider)
+    if not key:
+        env = "MISTRAL_VIBE_API_KEY" if provider == "vibe-cli" else "MISTRAL_API_KEY"
+        return _unavailable(f"No Mistral key ({env}) in this profile.", source=source)
+    auth = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    try:
+        budget = _get_json(_MISTRAL_BILLING_BASE + "/billing/budget", auth)
+    except _ProbeAuthError as exc:  # noqa: BLE001
+        return _unavailable(f"Mistral rejected the key ({_describe_error(exc)}).", source=source)
+    except _ProbeUnsupported as exc:  # noqa: BLE001
+        return _unavailable(f"Mistral billing is not offered for this account ({_describe_error(exc)}).",
+                            source=source)
+    except Exception as exc:  # noqa: BLE001
+        return _unavailable(f"Mistral billing probe failed: {_describe_error(exc)}", source=source)
+
+    block = budget.get(budget_key) if isinstance(budget, dict) else None
+    if not isinstance(block, dict):
+        return _unavailable(f"Mistral returned no {budget_key} row for this account.", source=source)
+    percent = block.get("usage_percentage")
+    if percent is None:
+        percent = budget.get("usage_percentage")
+    if not isinstance(percent, (int, float)) or isinstance(percent, bool):
+        return _unavailable("Mistral returned no usage percentage for this budget.", source=source)
+
+    plan = None
+    try:
+        subscription = _get_json(_MISTRAL_BILLING_BASE + "/billing/subscription", auth)
+        name = subscription.get("plan_name")
+        if isinstance(name, str) and name.strip():
+            plan = _MISTRAL_PLAN_TITLES.get(name.strip().upper(), name.strip())
+    except Exception:  # noqa: BLE001 - the plan line is cosmetic; the window still stands
+        log.debug("mistral subscription read failed", exc_info=True)
+
+    details = []
+    currency = block.get("currency")
+    total = block.get("initial_budget")
+    if isinstance(currency, str) and currency.isalpha() and isinstance(total, (int, float)):
+        details.append(f"Spent: {float(percent) * float(total) / 100:.2f} of {float(total):.2f} {currency}")
+    payg = block.get("payg_enabled")
+    if payg is True:
+        details.append("Pay-as-you-go: on (usage past 100% is billed)")
+    elif payg is False:
+        details.append("Pay-as-you-go: off (pauses at 100%)")
+
+    used = max(0.0, min(100.0, float(percent)))
+    return {
+        "available": True,
+        "source": source,
+        "title": "Mistral Vibe plan" if provider == "vibe-cli" else "Mistral API plan",
+        "plan": plan,
+        "windows": [{
+            "label": window_label,
+            "used_percent": used,
+            "remaining_percent": max(0.0, 100.0 - used),
+            "reset_at": _iso(_parse_iso(block.get("reset_at"))),
+            "detail": None,
+        }],
+        "details": details,
+        "unavailable_reason": None,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _parse_iso(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 _PROBES: dict[str, Callable[[], dict[str, Any]]] = {
     "anthropic": lambda: _probe_standard("anthropic"),
     "openai-codex": lambda: _probe_standard("openai-codex"),
@@ -653,6 +780,8 @@ _PROBES: dict[str, Callable[[], dict[str, Any]]] = {
     "deepseek": _probe_deepseek,
     "claude-subscription-directsdk-experimental": lambda: _probe_standard(
         "claude-subscription-directsdk-experimental"),
+    "vibe-cli": lambda: _probe_mistral_billing("vibe-cli"),
+    "mistral": lambda: _probe_mistral_billing("mistral"),
 }
 
 
