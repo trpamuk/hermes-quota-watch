@@ -18,4 +18,5 @@ jobs:
       - run: node --check desktop/plugin.js
       - run: node --experimental-vm-modules --test desktop/plugin.test.mjs
       - run: python -m py_compile dashboard/plugin_api.py __init__.py
+      - run: python -m unittest discover -s tests -v
       - run: python -m json.tool dashboard/manifest.json > /dev/null
