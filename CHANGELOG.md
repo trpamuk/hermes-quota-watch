@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The profile picker gains an **All profiles** option: it shows every profile where Quota Watch is
   enabled on one page, one section per profile, without combining or averaging their percentages.
-- **Mistral quotas**: `vibe-cli` (Vibe Code monthly allowance) and `mistral` (API monthly budget)
-  now show live usage from Mistral's billing API. They are two separate subscriptions on the same
-  organization, so each gets its own card and they are never combined.
+- **Mistral quotas**: `vibe-cli` (the plan's Vibe Code budget) and `mistral` (the plan's API
+  budget) now show live usage from Mistral's billing API. One plan, two budgets: each gets its own
+  card, only its own row, and they are never combined.
 
 ### Fixed
 

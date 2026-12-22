@@ -684,11 +684,12 @@ def _mistral_key(provider: str) -> Optional[str]:
 
 
 def _probe_mistral_billing(provider: str) -> dict[str, Any]:
-    """Mistral plan usage: one monthly budget window per provider.
+    """Mistral usage for one provider: the monthly budget row that belongs to it.
 
-    ``GET /billing/budget`` carries both budgets (``vibe_budget`` and ``api_budget``);
-    ``GET /billing/subscription`` only names the plan. The two are separate allowances
-    billed to the same organization — never summed, each one its own card.
+    ``GET /billing/budget`` carries both rows of the same plan — ``vibe_budget`` and
+    ``api_budget`` — and ``GET /billing/subscription`` only names the plan. Each
+    provider reads **only its own row**: the two budgets are never summed, and a missing
+    row must not be filled from the other one.
     """
     budget_key, window_label = _MISTRAL_BUDGETS[provider]
     source = f"mistral_billing_{budget_key}"
@@ -710,11 +711,13 @@ def _probe_mistral_billing(provider: str) -> dict[str, Any]:
     block = budget.get(budget_key) if isinstance(budget, dict) else None
     if not isinstance(block, dict):
         return _unavailable(f"Mistral returned no {budget_key} row for this account.", source=source)
+    # Only this row's number. The payload also carries a budget-level ``usage_percentage``
+    # (the merged figure of whichever budget is active), and reading it here would let the
+    # other budget's number land on this card.
     percent = block.get("usage_percentage")
-    if percent is None:
-        percent = budget.get("usage_percentage")
     if not isinstance(percent, (int, float)) or isinstance(percent, bool):
-        return _unavailable("Mistral returned no usage percentage for this budget.", source=source)
+        return _unavailable(f"Mistral returned no usage percentage for the {budget_key} row.",
+                            source=source)
 
     plan = None
     try:
@@ -730,11 +733,13 @@ def _probe_mistral_billing(provider: str) -> dict[str, Any]:
     total = block.get("initial_budget")
     if isinstance(currency, str) and currency.isalpha() and isinstance(total, (int, float)):
         details.append(f"Spent: {float(percent) * float(total) / 100:.2f} of {float(total):.2f} {currency}")
+    # Whether usage stops at 100% is a billing setting, not something this probe can
+    # claim: the budget row only says whether pay-as-you-go is enabled.
     payg = block.get("payg_enabled")
     if payg is True:
         details.append("Pay-as-you-go: on (usage past 100% is billed)")
     elif payg is False:
-        details.append("Pay-as-you-go: off (pauses at 100%)")
+        details.append("Pay-as-you-go: off (no billing past 100%)")
 
     used = max(0.0, min(100.0, float(percent)))
     return {
