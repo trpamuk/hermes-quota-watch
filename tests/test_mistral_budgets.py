@@ -167,6 +167,26 @@ class MistralBudgetIsolation(unittest.TestCase):
         self.assertEqual(vibe["used"], 100.0)
         self.assertEqual(api["used"], 0.0)
 
+    def test_an_overage_clamps_the_bar_but_still_names_the_real_figure(self):
+        """A budget past 100% is a real state: hiding it would be a fabricated bar."""
+        payload = _both_rows()
+        payload["vibe_budget"]["usage_percentage"] = 137.5
+        API._get_json = self._fake(payload)
+        out = API._PROBES["vibe-cli"]()
+        window = out["windows"][0]
+        self.assertEqual(window["used_percent"], 100.0)          # the bar stops at 100
+        self.assertEqual(window["remaining_percent"], 0.0)
+        self.assertIn("137.5%", window["detail"])                # the number does not
+        joined = " | ".join(out["details"])
+        self.assertIn("Over budget", joined)
+        self.assertIn("137.5%", joined)
+        # 137.5% of 150.00 USD = 206.25
+        self.assertIn("206.25", joined)
+        # The other budget is untouched by its neighbour's overage.
+        api = self.card("mistral")
+        self.assertEqual(api["used"], 80.0)
+        self.assertIsNone(api["reason"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

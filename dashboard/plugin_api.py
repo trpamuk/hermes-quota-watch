@@ -728,11 +728,19 @@ def _probe_mistral_billing(provider: str) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - the plan line is cosmetic; the window still stands
         log.debug("mistral subscription read failed", exc_info=True)
 
+    raw = float(percent)
     details = []
     currency = block.get("currency")
     total = block.get("initial_budget")
     if isinstance(currency, str) and currency.isalpha() and isinstance(total, (int, float)):
-        details.append(f"Spent: {float(percent) * float(total) / 100:.2f} of {float(total):.2f} {currency}")
+        details.append(f"Spent: {raw * float(total) / 100:.2f} of {float(total):.2f} {currency}")
+    # The bar stops at 100%, but the number must not: a budget past its limit is a real
+    # state, and clamping it silently would hide the overage from the user.
+    if raw > 100.0:
+        line = f"Over budget: {raw:.1f}% of the monthly allowance used"
+        if isinstance(currency, str) and currency.isalpha() and isinstance(total, (int, float)) and float(total) > 0:
+            line += f" ({raw * float(total) / 100:.2f} of {float(total):.2f} {currency})"
+        details.append(line)
     # Whether usage stops at 100% is a billing setting, not something this probe can
     # claim: the budget row only says whether pay-as-you-go is enabled.
     payg = block.get("payg_enabled")
@@ -741,7 +749,11 @@ def _probe_mistral_billing(provider: str) -> dict[str, Any]:
     elif payg is False:
         details.append("Pay-as-you-go: off (no billing past 100%)")
 
-    used = max(0.0, min(100.0, float(percent)))
+    used = max(0.0, min(100.0, raw))
+    window_detail = None
+    if raw > 100.0:
+        # Keep the real figure on the window too, so the row can show it next to the bar.
+        window_detail = f"{raw:.1f}% used"
     return {
         "available": True,
         "source": source,
@@ -752,7 +764,7 @@ def _probe_mistral_billing(provider: str) -> dict[str, Any]:
             "used_percent": used,
             "remaining_percent": max(0.0, 100.0 - used),
             "reset_at": _iso(_parse_iso(block.get("reset_at"))),
-            "detail": None,
+            "detail": window_detail,
         }],
         "details": details,
         "unavailable_reason": None,
