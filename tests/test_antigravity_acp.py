@@ -298,6 +298,39 @@ class AntigravityAcpProbeTests(unittest.TestCase):
         self.assertIn("antigravity-acp", API._PROBES)
         self.assertEqual(API._FALLBACK_LABELS.get("antigravity-acp"), "Antigravity ACP")
 
+    def test_concurrent_usage_requests_coalesce_via_singleflight(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        calls = 0
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_build(home, profile_name):
+            nonlocal calls
+            calls += 1
+            started.set()
+            release.wait(timeout=5.0)
+            return {"profile": profile_name, "providers": [], "probe_seconds": 0.1}
+
+        API._cache.clear()
+        API._inflight.clear()
+        with mock.patch.object(API, "_resolve_profile", return_value=(self.profile_home, "default", None, 200)), \
+             mock.patch.object(API, "_build_payload", side_effect=slow_build):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f1 = pool.submit(API.get_usage, "default", True)
+                self.assertTrue(started.wait(timeout=2.0))
+                f2 = pool.submit(API.get_usage, "default", True)
+                f3 = pool.submit(API.get_usage, "default", False)
+                # Let f2/f3 attach to the in-flight build before releasing it.
+                threading.Event().wait(0.05)
+                release.set()
+                results = [f1.result(timeout=5.0), f2.result(timeout=5.0), f3.result(timeout=5.0)]
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all(r["profile"] == "default" for r in results))
+        self.assertEqual(API._inflight, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

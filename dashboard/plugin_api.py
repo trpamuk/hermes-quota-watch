@@ -50,6 +50,20 @@ _ACTIVITY_WINDOW_DAYS = 30
 _cache_lock = threading.Lock()
 _cache: dict[str, Any] = {}
 
+
+class _InflightBuild:
+    """Coalesces concurrent ``/usage`` builds for the same profile (singleflight)."""
+
+    __slots__ = ("event", "payload", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.payload: Optional[dict[str, Any]] = None
+        self.error: Optional[BaseException] = None
+
+
+_inflight: dict[str, _InflightBuild] = {}
+
 _FALLBACK_LABELS = {
     "nous": "Nous Portal",
     "openrouter": "OpenRouter",
@@ -1195,16 +1209,43 @@ def get_usage(
             payload["cached"] = True
             payload["cache_age_seconds"] = round(now - entry["at"], 1)
             return payload
-    started = time.time()
-    payload = _build_payload(home, resolved)
-    payload["cached"] = False
-    payload["cache_age_seconds"] = 0.0
-    with _cache_lock:
-        current = _cache.get(key)
-        # A slower build that began before the stored one must not overwrite its fresher data.
-        if current is None or current.get("started", 0.0) <= started:
-            _cache[key] = {"at": time.time(), "started": started, "payload": payload}
-    return payload
+        existing = _inflight.get(key)
+        if existing is None:
+            build = _InflightBuild()
+            _inflight[key] = build
+            owner = True
+        else:
+            build = existing
+            owner = False
+
+    if not owner:
+        build.event.wait(timeout=_PROBE_TIMEOUT + 5.0)
+        if build.error is not None:
+            raise build.error
+        if build.payload is not None:
+            return dict(build.payload)
+        return _build_payload(home, resolved)
+
+    try:
+        started = time.time()
+        payload = _build_payload(home, resolved)
+        payload["cached"] = False
+        payload["cache_age_seconds"] = 0.0
+        build.payload = payload
+        with _cache_lock:
+            current = _cache.get(key)
+            # A slower build that began before the stored one must not overwrite its fresher data.
+            if current is None or current.get("started", 0.0) <= started:
+                _cache[key] = {"at": time.time(), "started": started, "payload": payload}
+        return dict(payload)
+    except BaseException as exc:
+        build.error = exc
+        raise
+    finally:
+        with _cache_lock:
+            if _inflight.get(key) is build:
+                _inflight.pop(key, None)
+        build.event.set()
 
 
 @router.get("/health")
