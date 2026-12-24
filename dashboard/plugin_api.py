@@ -18,9 +18,15 @@ own. Secrets are resolved in-process and never serialized: the wire carries
 from __future__ import annotations
 
 import contextvars
+import json
 import logging
+import math
 import os
+import re
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -63,6 +69,7 @@ _FALLBACK_LABELS = {
     "claude-subscription-directsdk-experimental": "Claude Code (subscription)",
     "vibe-cli": "Mistral Vibe (CLI)",
     "mistral": "Mistral API",
+    "antigravity-acp": "Antigravity ACP",
 }
 
 # Providers whose subscription quota can be read live.
@@ -70,6 +77,7 @@ _QUOTA_CAPABLE = frozenset({
     "anthropic", "openai-codex", "openrouter", "nous", "copilot",
     "opencode-go", "opencode-zen", "zai", "kimi-coding", "minimax", "deepseek",
     "claude-subscription-directsdk-experimental", "vibe-cli", "mistral",
+    "antigravity-acp",
 })
 
 _ENV_HINTS = {
@@ -129,8 +137,8 @@ def _server_home() -> Path:
 _PLUGIN_ID = "quota-watch"
 
 
-def _plugin_enabled_in(path: Path) -> bool:
-    """Whether the profile at ``path`` lists this plugin in ``plugins.enabled``."""
+def _plugin_enabled_in(path: Path, plugin_id: str = _PLUGIN_ID) -> bool:
+    """Whether the profile at ``path`` lists ``plugin_id`` in ``plugins.enabled``."""
     try:
         from hermes_yaml import safe_load
 
@@ -139,9 +147,9 @@ def _plugin_enabled_in(path: Path) -> bool:
         plugins = cfg.get("plugins") or {}
         enabled = plugins.get("enabled")
         disabled = plugins.get("disabled")
-        if isinstance(disabled, list) and _PLUGIN_ID in disabled:
+        if isinstance(disabled, list) and plugin_id in disabled:
             return False  # plugins.disabled wins over plugins.enabled in Hermes
-        return isinstance(enabled, list) and _PLUGIN_ID in enabled
+        return isinstance(enabled, list) and plugin_id in enabled
     except Exception:  # noqa: BLE001 - unreadable config means "not enabled"
         log.debug("could not read plugins.enabled for %s", path, exc_info=True)
         return False
@@ -783,6 +791,248 @@ def _parse_iso(value: Any) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+_AGY_PLUGIN_ID = "antigravity-acp-provider"
+_AGY_PROBE_TIMEOUT = 10.0
+_AGY_ISOLATED_HOME_OPT_OUTS = frozenset({"0", "false", "off", "disabled"})
+_AGY_CLI_STEMS = frozenset({"agy", "antigravity"})
+_AGY_MODELS_SUFFIX_RE = re.compile(r"\s+models$", re.IGNORECASE)
+_AGY_MODELS_PREFIX_RE = re.compile(r"^models\s+within\s+this\s+group:\s*", re.IGNORECASE)
+_AGY_WINDOW_ORDER = {"5h": 0, "five_hour": 0, "session": 0, "weekly": 1, "7d": 1}
+_AGY_WINDOW_LABELS = {"5h": "5h", "weekly": "Weekly"}
+_AGY_CHILD_ENV_KEYS = frozenset({
+    "PATH", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "TMP", "TEMP", "TMPDIR",
+    "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+})
+
+
+def _antigravity_launch_config(profile_home: Path) -> dict[str, Any]:
+    """Read the profile's ``antigravity-acp-provider/launch_config.json`` safely."""
+    path = profile_home / "plugins" / _AGY_PLUGIN_ID / "launch_config.json"
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 - unreadable config fails closed
+        log.debug("could not read antigravity launch_config.json for %s", profile_home, exc_info=True)
+        return {}
+
+
+def _antigravity_isolated_home(
+    profile_home: Path, launch_cfg: Optional[dict[str, Any]] = None,
+) -> Optional[Path]:
+    """The profile's own isolated Antigravity home — never ambient ``HOME``."""
+    cfg = launch_cfg if launch_cfg is not None else _antigravity_launch_config(profile_home)
+    env_cfg = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    explicit = str(env_cfg.get("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME") or "").strip()
+    if explicit:
+        if explicit.lower() in _AGY_ISOLATED_HOME_OPT_OUTS:
+            return None
+        candidate = Path(os.path.expandvars(os.path.expanduser(explicit)))
+        return candidate if candidate.is_absolute() and candidate.is_dir() else None
+    default = profile_home / "plugin-data" / "antigravity-acp" / "isolated-home"
+    return default if default.is_dir() else None
+
+
+def _antigravity_is_configured(profile_home: Path) -> bool:
+    """Whether ``antigravity-acp`` is enabled and has an account home in ``profile_home``."""
+    if not _plugin_enabled_in(profile_home, _AGY_PLUGIN_ID):
+        return False
+    launch_cfg = _antigravity_launch_config(profile_home)
+    if _antigravity_isolated_home(profile_home, launch_cfg) is not None:
+        return True
+    env_cfg = launch_cfg.get("env") if isinstance(launch_cfg.get("env"), dict) else {}
+    accounts = str(env_cfg.get("ACP_MUX_ACCOUNTS") or "").strip()
+    return bool(accounts and Path(accounts).is_file())
+
+
+def _is_agy_executable(path_str: Optional[str]) -> Optional[str]:
+    if not path_str:
+        return None
+    candidate = Path(path_str)
+    if candidate.stem.lower() not in _AGY_CLI_STEMS:
+        return None
+    if candidate.is_file() and os.access(str(candidate), os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _resolve_agy_cli(
+    profile_home: Path, launch_cfg: Optional[dict[str, Any]] = None,
+) -> Optional[str]:
+    """Resolve the unified ``agy`` binary that supports ``usage --json``."""
+    cfg = launch_cfg if launch_cfg is not None else _antigravity_launch_config(profile_home)
+    cmd = str(cfg.get("process_command") or "").strip()
+    if cmd:
+        return _is_agy_executable(cmd) if Path(cmd).is_absolute() else _is_agy_executable(shutil.which(cmd))
+    for candidate in (
+        shutil.which("agy"),
+        str(profile_home / ".local" / "bin" / "agy"),
+        str(profile_home / "home" / ".local" / "bin" / "agy"),
+    ):
+        found = _is_agy_executable(candidate)
+        if found:
+            return found
+    return None
+
+
+def _agy_child_env(isolated_home: Path) -> dict[str, str]:
+    """Minimal child env pinned to the profile's isolated home with auto-update disabled."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if k in _AGY_CHILD_ENV_KEYS and not k.startswith("ACP_MUX_")
+    }
+    env["HOME"] = str(isolated_home)
+    env["GEMINI_HOME"] = str(isolated_home / ".gemini")
+    # Prevent the unified CLI from overwriting its own binary during quota polling.
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    return env
+
+
+def _run_agy_usage(
+    cli: str, isolated_home: Path, timeout: float = _AGY_PROBE_TIMEOUT,
+) -> subprocess.CompletedProcess:
+    """Run ``<agy> usage --json`` in an isolated scratch directory."""
+    cwd = tempfile.mkdtemp(prefix="quota-watch-agy-")
+    try:
+        return subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [cli, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_agy_child_env(isolated_home),
+            cwd=cwd,
+        )
+    finally:
+        shutil.rmtree(cwd, ignore_errors=True)
+
+
+def _format_agy_group_label(name: str) -> str:
+    shortened = _AGY_MODELS_SUFFIX_RE.sub("", name.strip(), count=1).strip()
+    shortened = re.sub(r"\s+and\s+", " & ", shortened, flags=re.IGNORECASE)
+    return shortened or name.strip() or "Model"
+
+
+def _parse_agy_usage_payload(raw_stdout: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse ``agy usage --json`` into Quota Watch windows (5h before Weekly) and model details."""
+    try:
+        payload = json.loads(raw_stdout)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("invalid json") from exc
+    if not isinstance(payload, dict) or str(payload.get("status") or "") != "SUCCESS":
+        raise ValueError("unsuccessful status")
+    command = payload.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    if not isinstance(data, dict):
+        raise ValueError("missing command.data")
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        raise ValueError("missing groups")
+
+    windows: list[dict[str, Any]] = []
+    details: list[str] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        group_name = str(group.get("name") or "").strip()
+        group_label = _format_agy_group_label(group_name)
+        desc = str(group.get("description") or "").strip()
+        if desc:
+            models_text = _AGY_MODELS_PREFIX_RE.sub("", desc, count=1).strip()
+            if models_text:
+                details.append(f"{group_label}: {models_text}")
+
+        raw_buckets = [b for b in (group.get("buckets") or []) if isinstance(b, dict)]
+        indexed_buckets = sorted(
+            enumerate(raw_buckets),
+            key=lambda pair: (
+                _AGY_WINDOW_ORDER.get(str(pair[1].get("window") or "").strip().lower(), 99),
+                pair[0],
+            ),
+        )
+        for _, bucket in indexed_buckets:
+            fraction = bucket.get("remaining_fraction")
+            if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+                continue
+            rem = float(fraction)
+            if not math.isfinite(rem):
+                continue
+            clamped_rem = max(0.0, min(1.0, rem))
+            used = round((1.0 - clamped_rem) * 100.0, 2)
+            raw_window = str(bucket.get("window") or "").strip()
+            win_label = (
+                _AGY_WINDOW_LABELS.get(raw_window.lower())
+                or raw_window
+                or str(bucket.get("name") or "").strip()
+                or str(bucket.get("id") or "").strip()
+                or "Limit"
+            )
+            label = f"{group_label} · {win_label}" if group_name else win_label
+            reset_at = _iso(_parse_iso(bucket.get("reset_time")))
+            windows.append(_window(label, used, reset_at, None))
+    return windows, details
+
+
+def _probe_antigravity_acp() -> dict[str, Any]:
+    """Antigravity ACP quota: Core plugin hook first, then profile-scoped ``agy usage --json``."""
+    profile_home = _hermes_home()
+    if not _plugin_enabled_in(profile_home, _AGY_PLUGIN_ID):
+        return _unavailable("Antigravity ACP plugin is not enabled in this profile.", source="agy_usage")
+
+    try:
+        from agent.account_usage import fetch_account_usage
+
+        snapshot = fetch_account_usage("antigravity-acp")
+        if snapshot is not None and getattr(snapshot, "available", False):
+            return _serialize_snapshot(snapshot)
+    except Exception:  # noqa: BLE001 - fall back to direct agy CLI query below
+        log.debug("antigravity-acp core usage hook unavailable, falling back to agy CLI", exc_info=True)
+
+    launch_cfg = _antigravity_launch_config(profile_home)
+    isolated_home = _antigravity_isolated_home(profile_home, launch_cfg)
+    if isolated_home is None:
+        return _unavailable("Antigravity ACP has no signed-in isolated home in this profile.", source="agy_usage")
+
+    cli = _resolve_agy_cli(profile_home, launch_cfg)
+    if cli is None:
+        return _unavailable("Antigravity CLI (agy) not found for this profile.", source="agy_usage")
+
+    try:
+        proc = _run_agy_usage(cli, isolated_home)
+    except subprocess.TimeoutExpired:
+        return _unavailable("Antigravity quota probe timed out.", source="agy_usage")
+    except Exception as exc:  # noqa: BLE001 - wire-safe class name only
+        return _unavailable(f"Antigravity quota probe failed: {_describe_error(exc)}", source="agy_usage")
+
+    rc = int(getattr(proc, "returncode", -1))
+    if rc != 0:
+        return _unavailable(
+            f"Antigravity CLI exited with status {rc} (not signed in or unreachable).",
+            source="agy_usage",
+        )
+
+    try:
+        windows, details = _parse_agy_usage_payload(str(getattr(proc, "stdout", "") or ""))
+    except ValueError:
+        return _unavailable("Antigravity CLI returned an unreadable usage payload.", source="agy_usage")
+
+    if not windows:
+        return _unavailable("Antigravity CLI returned no quota windows.", source="agy_usage")
+
+    return {
+        "available": True,
+        "source": "agy_usage",
+        "title": "Antigravity ACP limits",
+        "plan": None,
+        "windows": windows,
+        "details": details,
+        "unavailable_reason": None,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 _PROBES: dict[str, Callable[[], dict[str, Any]]] = {
     "anthropic": lambda: _probe_standard("anthropic"),
     "openai-codex": lambda: _probe_standard("openai-codex"),
@@ -799,6 +1049,7 @@ _PROBES: dict[str, Callable[[], dict[str, Any]]] = {
         "claude-subscription-directsdk-experimental"),
     "vibe-cli": lambda: _probe_mistral_billing("vibe-cli"),
     "mistral": lambda: _probe_mistral_billing("mistral"),
+    "antigravity-acp": _probe_antigravity_acp,
 }
 
 
@@ -836,6 +1087,11 @@ def _configured_providers() -> set[str]:
                     configured.add(provider)
             except Exception:  # noqa: BLE001 — unscoped/unavailable means not configured
                 log.debug("secret lookup unavailable for %s", provider)
+    try:
+        if _antigravity_is_configured(_hermes_home()):
+            configured.add("antigravity-acp")
+    except Exception:  # noqa: BLE001 - unreadable config must not break other providers
+        log.debug("antigravity-acp configuration check failed", exc_info=True)
     return configured
 
 

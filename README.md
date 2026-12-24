@@ -58,6 +58,7 @@ abbreviation `Intl` reports for that zone (`AEDT`, `GMT+11`, …), never a fixed
 | `claude-subscription-directsdk-experimental` | provider plugin's `/usage` hook (Claude Code `get_usage`: session, weekly, per-model) |
 | `vibe-cli` | `api.mistral.ai/v1/billing/budget` → `vibe_budget` + `/billing/subscription` (monthly Vibe Code allowance) |
 | `mistral` | `api.mistral.ai/v1/billing/budget` → `api_budget` + `/billing/subscription` (monthly API budget) |
+| `antigravity-acp` | provider plugin `/usage` hook, with profile-scoped `agy usage --json` fallback (Gemini & Claude/GPT 5h + weekly windows) |
 
 Mistral is **one plan with two separate usage budgets**, so it gets two cards and they are never
 summed or averaged: `vibe-cli` reads only the `vibe_budget` row (the Vibe Code budget, key from

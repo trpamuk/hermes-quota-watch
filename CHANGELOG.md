@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Mistral quotas**: `vibe-cli` (the plan's Vibe Code budget) and `mistral` (the plan's API
   budget) now show live usage from Mistral's billing API. One plan, two budgets: each gets its own
   card, only its own row, and they are never combined.
+- **Antigravity ACP quotas** (`antigravity-acp`): reads live 5h and weekly windows for Gemini and
+  Claude & GPT model pools via Hermes' provider usage hook, falling back to profile-scoped
+  `agy usage --json` (isolated home, auto-update disabled) when the plugin uses the unified `agy`
+  binary directly.
 
 ### Fixed
 
